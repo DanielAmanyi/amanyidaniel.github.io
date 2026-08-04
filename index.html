@@ -508,6 +508,15 @@
     margin-top: 60px;
     padding-top: 32px;
     border-top: 1px solid var(--border);
+    position: sticky;
+    bottom: 32px;
+    z-index: 10;
+    background: rgba(8, 11, 16, 0.92);
+    backdrop-filter: blur(8px);
+    padding: 20px 24px;
+    border: 1px solid var(--border);
+    margin-left: -24px;
+    margin-right: -24px;
   }
 
   .stat-num {
@@ -2168,24 +2177,22 @@
   // Nothing in stages 2–4 starts until the previous stage fully finishes.
   // ─────────────────────────────────────────────────────────────────
 
-  let terminalScrollEnabled = false; // stage 4: terminal scroll hand-off
-
-  // ── STAGE 4 helpers (defined early, armed late) ──────────────────
+  let terminalScrollEnabled = false; // stage 4: terminal scroll-lock active
+  let terminalTypingComplete = false; // true once all chars typed via scroll
 
   let lastHeroCharCount = AUTO_TYPE_CHARS;
 
-  function getHeroTypeScrollDistance() {
-    return window.innerHeight * 0.28;
-  }
+  // Virtual scroll accumulator — collects wheel deltaY while locked,
+  // maps to char progress. Page does not move until text is complete.
+  let virtualScroll = 0;
+  const TERMINAL_SCROLL_TOTAL = 1200; // total virtual px to complete the rest of text
 
-  function updateHeroTyping() {
-    if (!terminalScrollEnabled) return;
-    const heroTop = heroSectionEl ? heroSectionEl.offsetTop : 0;
-    const scrollY = window.scrollY;
-    let progress = (scrollY - heroTop) / getHeroTypeScrollDistance();
-    progress = Math.max(0, Math.min(1, progress));
-    const scrolledChars = Math.floor(progress * (TERMINAL_TEXT.length - AUTO_TYPE_CHARS));
-    const charCount = AUTO_TYPE_CHARS + scrolledChars;
+  function applyTerminalScrollProgress(delta) {
+    virtualScroll = Math.max(0, Math.min(TERMINAL_SCROLL_TOTAL, virtualScroll + delta));
+    const progress = virtualScroll / TERMINAL_SCROLL_TOTAL;
+    const remaining = TERMINAL_TEXT.length - AUTO_TYPE_CHARS;
+    const charCount = AUTO_TYPE_CHARS + Math.floor(progress * remaining);
+
     if (charCount !== lastHeroCharCount) {
       const shown = TERMINAL_TEXT.slice(0, charCount);
       if (termOutputEl) {
@@ -2193,12 +2200,38 @@
       }
       lastHeroCharCount = charCount;
     }
+
+    if (charCount >= TERMINAL_TEXT.length) {
+      terminalTypingComplete = true;
+      terminalScrollEnabled = false; // release the lock
+    }
   }
 
-  window.addEventListener('scroll', () => {
-    requestAnimationFrame(updateHeroTyping);
-  }, { passive: true });
-  window.addEventListener('resize', updateHeroTyping);
+  // Wheel handler that intercepts scroll while terminal lock is active
+  function handleTerminalScrollLock(e) {
+    if (!terminalScrollEnabled) return;
+    e.preventDefault();
+    applyTerminalScrollProgress(e.deltaY);
+  }
+
+  // Touch support for the scroll-lock
+  let lockTouchStartY = null;
+  function handleLockTouchStart(e) {
+    if (!terminalScrollEnabled) return;
+    lockTouchStartY = e.touches[0].clientY;
+  }
+  function handleLockTouchMove(e) {
+    if (!terminalScrollEnabled || lockTouchStartY === null) return;
+    e.preventDefault();
+    const delta = lockTouchStartY - e.touches[0].clientY;
+    lockTouchStartY = e.touches[0].clientY;
+    applyTerminalScrollProgress(delta);
+  }
+
+  window.addEventListener('wheel', handleTerminalScrollLock, { passive: false });
+  window.addEventListener('touchstart', handleLockTouchStart, { passive: true });
+  window.addEventListener('touchmove', handleLockTouchMove, { passive: false });
+  window.addEventListener('resize', () => {});
 
   // ── STAGE 3: Nav reveal ──────────────────────────────────────────
   function stageNavReveal(onDone) {
@@ -2263,11 +2296,10 @@
     stageTerminalType(() => {
       // Terminal done → nav starts immediately (0s gap)
       stageNavReveal(() => {
-        // Nav done → 4 second pause → stats armed
+        // Nav done → 4 second pause → terminal scroll-lock + stats animation
         setTimeout(() => {
-          terminalScrollEnabled = true;
-          updateHeroTyping();
-          statsArmed = true; // stats now respond to scroll
+          terminalScrollEnabled = true; // wheel now drives text, not page
+          runStatsAnimation();          // stats count up immediately
         }, NAV_STATS_GAP);
       });
     });
@@ -2312,41 +2344,53 @@
     }, stepTime);
   }
 
-  // Stats scroll-scrub: numbers roll up as user scrolls the stats row into
-  // view. Starts when the stats enter the bottom of the viewport, completes
-  // when they reach roughly the vertical center — well within hero view.
-  const heroStatsEl = document.getElementById('heroStats');
-  const STAT_TARGETS = [6, 8, 5, null]; // matches HTML data-target values
+  // Stats count-up: pure timed animation, no scroll dependency.
+  // Fires immediately when statsArmed is set (after the 4s gap post-nav).
+  // Each stat counts from 0 to its target over ~2s, staggered 400ms apart.
+  const STAT_TARGETS  = [6, 8, 5, null]; // [years, certs, projects, ∞]
   const STAT_SUFFIXES = ['+', '', '', ''];
-  const STAT_STARTS   = [0, 0.25, 0.5, 0.75]; // staggered start within range
-  let statsArmed = false; // only activates after stage 4 arms it
+  let statsArmed = false;
 
-  function renderStatAtProgress(el, target, suffix, p) {
-    p = Math.max(0, Math.min(1, p));
+  function animateStat(el, target, suffix, duration, onDone) {
     if (target === null) {
-      el.textContent = p >= 1 ? '∞' : (Math.floor(Math.random() * 9)).toString();
-    } else {
-      el.textContent = Math.floor(p * target) + (p >= 1 ? suffix : '');
+      // Infinity: flicker rapidly then lock
+      let ticks = 0;
+      const iv = setInterval(() => {
+        el.textContent = ticks % 2 === 0 ? Math.floor(Math.random() * 9) : '∞';
+        ticks++;
+        if (ticks > 14) {
+          clearInterval(iv);
+          el.textContent = '∞';
+          if (onDone) onDone();
+        }
+      }, 100);
+      return;
     }
+    const steps = 40;
+    const stepTime = duration / steps;
+    let current = 0;
+    const iv = setInterval(() => {
+      current++;
+      const val = Math.round((current / steps) * target);
+      el.textContent = val + (current >= steps ? suffix : '');
+      if (current >= steps) {
+        clearInterval(iv);
+        el.textContent = target + suffix;
+        if (onDone) onDone();
+      }
+    }, stepTime);
   }
 
-  function updateStatsOnScroll() {
-    if (!statsArmed || !heroStatsEl || statEls.length === 0) return;
-    const rect = heroStatsEl.getBoundingClientRect();
-    const vh = window.innerHeight;
-    // progress: 0 when stats are at bottom of viewport, 1 when at center
-    const progress = Math.max(0, Math.min(1,
-      (vh - rect.top) / (vh * 0.5)
-    ));
+  function runStatsAnimation() {
+    // Each stat fires 400ms after the previous one starts
     statEls.forEach((el, i) => {
-      const localP = Math.max(0, Math.min(1,
-        (progress - STAT_STARTS[i]) / (1 - STAT_STARTS[i])
-      ));
-      renderStatAtProgress(el, STAT_TARGETS[i], STAT_SUFFIXES[i], localP);
+      setTimeout(() => {
+        animateStat(el, STAT_TARGETS[i], STAT_SUFFIXES[i], 1800, null);
+      }, i * 400);
     });
   }
 
-  window.addEventListener('scroll', updateStatsOnScroll, { passive: true });
+  // Called from stage 4 waterfall — see below
 
 
   const reveals = document.querySelectorAll('.reveal');
